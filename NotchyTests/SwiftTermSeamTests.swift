@@ -313,6 +313,47 @@ struct SwiftTermSeamTests {
         #expect(lines(view.extractFullVisibleText()).suffix(2) == ["line60", "BACK"])
     }
 
+    /// Cell widths of the first `count` columns of a visible row.
+    private func widths(_ view: TerminalView, row: Int, count: Int = 14) -> [Int] {
+        let line = view.getTerminal().getLine(row: row)!
+        return (0..<count).map { Int(line[$0].width) }
+    }
+
+    /// Codex (ratatui) repaints only changed cells, so a shorter label written
+    /// over a longer one lands a space on half of a wide character. xterm and
+    /// iTerm2 blank the whole character; SwiftTerm 1.x leaves the other half,
+    /// and an orphaned continuation cell draws as a solid block.
+    @Test("Overwriting half of a wide character blanks the other half",
+          arguments: [
+              "\u{1b}[1;9H ",      // left half: 符's continuation at col 9 is orphaned
+              "\u{1b}[1;10H ",     // right half: 符 at col 8 loses its continuation
+              "\u{1b}[1;10H\u{1b}[1@", // insert: shifts the continuation away
+              "\u{1b}[1;9H\u{1b}[1P",  // delete: pulls the continuation onto col 8
+          ])
+    func splitWideCharacter(edit: String) {
+        let view = makeView()
+        deliver(view, "\u{1b}[H肤色修饰符  👍")
+        deliver(view, edit)
+        let row = widths(view, row: 0, count: 20)
+        for x in row.indices where row[x] == 0 {
+            #expect(x > 0 && row[x - 1] == 2, "orphaned continuation at col \(x): \(row)")
+        }
+        for x in row.indices.dropLast() where row[x] == 2 {
+            #expect(row[x + 1] == 0, "wide character without continuation at col \(x): \(row)")
+        }
+        // The untouched wide characters survive.
+        #expect(Array(row.prefix(8)) == [2, 0, 2, 0, 2, 0, 2, 0])
+    }
+
+    /// Canary for the repair above. When this fails, SwiftTerm blanks both
+    /// halves itself, and `repairSplitWideCells` can go.
+    @Test("SwiftTerm 1.x orphans a wide character's continuation (remove the repair when this fails)")
+    func upstreamSplitWideCharacterBugStillPresent() {
+        let view = makeView()
+        feed(view, "\u{1b}[H肤色修饰符\u{1b}[1;9H ") // feed bypasses the repair
+        #expect(widths(view, row: 0, count: 10)[9] == 0)
+    }
+
     @Test("NOTCHY_SESSION_ID reaches the spawned process")
     func sessionIdReachesChild() async throws {
         let view = makeView()

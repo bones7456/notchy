@@ -676,6 +676,52 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         }
     }
 
+    /// Writing, inserting or deleting over one half of a wide (CJK, emoji)
+    /// character leaves the other half behind in SwiftTerm 1.x. A width-0
+    /// continuation cell with no wide character to its left draws as a solid
+    /// foreground block, and a wide character whose continuation was
+    /// overwritten keeps drawing across its neighbour. xterm and iTerm2 blank
+    /// both halves instead, and TUIs like Codex (ratatui) rely on that when
+    /// they repaint only the changed cells. Returns whether a cell changed.
+    /// Fixed upstream in SwiftTerm 2.0 (`repairSeamsForWrite`/`repairWideSeam`,
+    /// not backported to 1.x) — drop this once on it.
+    @discardableResult
+    static func repairSplitWideCells(_ line: BufferLine, cols: Int) -> Bool {
+        let cols = min(cols, line.count)
+        var repaired = false
+        var x = 0
+        while x < cols {
+            let width = line[x].width
+            let orphanTail = width == 0 && (x == 0 || line[x - 1].width != 2)
+            let orphanHead = width == 2 && (x + 1 >= cols || line[x + 1].width != 0)
+            if orphanTail || orphanHead {
+                var blank = line[x]
+                blank.setValue(code: 32, size: 1)
+                line[x] = blank
+                repaired = true
+            }
+            x += width == 2 && !orphanHead ? 2 : 1
+        }
+        return repaired
+    }
+
+    /// Runs `repairSplitWideCells` over the rows SwiftTerm is about to redraw.
+    /// The update range counts from the live screen while `getLine` counts
+    /// from the viewport, so this only runs while the two coincide; output
+    /// that arrives while the user browses scrollback is left alone.
+    private func repairSplitWideCellsInUpdatedRows() {
+        guard isAlternateScreen || isViewportAtBottom else { return }
+        let terminal = getTerminal()
+        guard let range = terminal.getUpdateRange() else { return }
+        let first = max(0, range.startY), last = min(terminal.rows - 1, range.endY)
+        guard first <= last else { return }
+        for row in first...last {
+            if let line = terminal.getLine(row: row) {
+                Self.repairSplitWideCells(line, cols: terminal.cols)
+            }
+        }
+    }
+
     /// A drag that starts on the right half of a wide (CJK) character puts the
     /// selection's leading edge on that character's continuation cell. SwiftTerm
     /// highlights the character but its text extraction skips the continuation
@@ -853,6 +899,7 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
 
         super.dataReceived(slice: slice)
         hasNewData = true
+        repairSplitWideCellsInUpdatedRows()
 
         // Re-read the buffer: super may have switched buffers (entering or
         // leaving vim via \e[?1049h/l). The alternate buffer's yDisp is
