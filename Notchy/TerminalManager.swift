@@ -5,7 +5,6 @@ import UniformTypeIdentifiers
 class ClickThroughTerminalView: LocalProcessTerminalView {
     var sessionId: UUID?
     private var keyMonitor: Any?
-    private var scrollMonitor: Any?
     private var statusTimer: Timer?
     private(set) var hasNewData = false
     private var selectionCopyDebounceTimer: Timer?
@@ -528,7 +527,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         // stage 2 (force click), which drives the dictionary lookup.
         pressureConfiguration = NSPressureConfiguration(pressureBehavior: .primaryDeepClick)
         installArrowKeyMonitor()
-        installScrollMonitor()
         startStatusTimer()
     }
 
@@ -539,15 +537,11 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         // stage 2 (force click), which drives the dictionary lookup.
         pressureConfiguration = NSPressureConfiguration(pressureBehavior: .primaryDeepClick)
         installArrowKeyMonitor()
-        installScrollMonitor()
         startStatusTimer()
     }
 
     deinit {
         if let monitor = keyMonitor {
-            NSEvent.removeMonitor(monitor)
-        }
-        if let monitor = scrollMonitor {
             NSEvent.removeMonitor(monitor)
         }
         statusTimer?.invalidate()
@@ -764,47 +758,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
             guard let self else { return }
             guard self.selectedRange().length > 0 else { return }
             self.copy(self)
-        }
-    }
-
-    /// Intercept scroll wheel events when the terminal is in alternate screen mode.
-    /// - Mouse mode ON: forward as mouse button 4/5 presses (TUI handles scrolling)
-    /// - Mouse mode OFF: send UP/DOWN arrow key sequences (like iTerm2's
-    ///   "Send scroll events to alternate screen" option)
-    private func installScrollMonitor() {
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard let self = self, self.window?.firstResponder === self else { return event }
-
-            guard self.isAlternateScreen else { return event }
-            guard event.deltaY != 0 else { return event }
-
-            let lines = max(1, Int(abs(event.deltaY)))
-            let count = min(lines, 5)
-
-            if self.appRequestsMouseEvents {
-                let terminal = self.getTerminal()
-                // Mouse mode: forward as mouse button 4 (scroll up) / 5 (scroll down)
-                let button = event.deltaY > 0 ? 4 : 5
-                let flags = terminal.encodeButton(
-                    button: button, release: false,
-                    shift: event.modifierFlags.contains(.shift),
-                    meta: event.modifierFlags.contains(.option),
-                    control: event.modifierFlags.contains(.control)
-                )
-                for _ in 0..<count {
-                    terminal.sendEvent(buttonFlags: flags, x: 0, y: 0)
-                }
-            } else {
-                // No mouse mode: send arrow key sequences so the TUI can scroll.
-                // Match DECCKM (application cursor mode) the same way the arrow
-                // key monitor does, so less/vim/man actually recognize them.
-                let arrow: Character = event.deltaY > 0 ? "A" : "B" // A = Up, B = Down
-                let sequence = Self.arrowKeySequence(arrow, modifiers: [], applicationCursor: self.usesApplicationCursor)
-                for _ in 0..<count {
-                    self.send(txt: sequence)
-                }
-            }
-            return nil // consume the event
         }
     }
 

@@ -437,6 +437,76 @@ struct SwiftTermSeamTests {
         #expect(!view.canPasteCodexImage)
     }
 
+    // MARK: - Scroll wheel
+
+    /// A trackpad (precise, pixel-unit) scroll event at `point` in view coordinates.
+    private func trackpadScroll(_ pixels: Int32, at point: CGPoint = CGPoint(x: 100, y: 300)) throws -> NSEvent {
+        let cg = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+                                      wheelCount: 1, wheel1: pixels, wheel2: 0, wheel3: 0))
+        cg.location = point
+        let event = try #require(NSEvent(cgEvent: cg))
+        #expect(event.hasPreciseScrollingDeltas)
+        return event
+    }
+
+    /// SGR wheel reports (`ESC [ < 64/65 ; col ; row M`) in what the view sent.
+    private func wheelReports(_ view: RecordingTerminalView) -> [String] {
+        view.sentText.matches(of: /\x1b\[<6[45];\d+;\d+M/).map { String($0.output) }
+    }
+
+    /// Codex enables the alternate screen and SGR mouse reporting. Each
+    /// trackpad event carries a few pixels; SwiftTerm banks them and reports a
+    /// wheel step per row's worth, at the pointer. Notchy used to intercept
+    /// these and report each event as at least one step at column 1, row 1 —
+    /// over Codex's pinned prompt header — so the transcript barely moved.
+    @Test("Trackpad scrolling in a mouse-reporting TUI reports wheel steps at the pointer")
+    func trackpadScrollReportsWheel() throws {
+        let view = RecordingTerminalView(frame: Self.frame)
+        deliver(view, "\u{1b}[?1049h\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1003h\u{1b}[?1006h\u{1b}[?1007l")
+        // Mouse reporting is re-enabled on the chunk after the app asks for it.
+        deliver(view, "transcript")
+
+        view.scrollWheel(with: try trackpadScroll(1))
+        #expect(wheelReports(view).isEmpty, "a 1px nudge is less than a row")
+
+        for _ in 0..<199 { view.scrollWheel(with: try trackpadScroll(1)) }
+        let steps = wheelReports(view)
+        #expect(steps.count > 1 && steps.count < 50, "200px should be a handful of rows, not one per event: \(steps.count)")
+        #expect(steps.allSatisfy { $0.hasPrefix("\u{1b}[<64;") })
+
+        // The report follows the pointer rather than a fixed cell.
+        view.sent = []
+        view.scrollWheel(with: try trackpadScroll(200, at: CGPoint(x: 100, y: 300)))
+        let here = try #require(wheelReports(view).first)
+        view.sent = []
+        view.scrollWheel(with: try trackpadScroll(200, at: CGPoint(x: 400, y: 100)))
+        let there = try #require(wheelReports(view).first)
+        #expect(here != there)
+        #expect(!here.hasPrefix("\u{1b}[<64;1;1M"))
+    }
+
+    /// less, man and vim without `mouse=a` use the alternate screen without
+    /// mouse reporting; SwiftTerm's alternate scroll mode (DECSET 1007, on by
+    /// default) turns the wheel into arrows that honor DECCKM.
+    @Test("Trackpad scrolling in a pager sends arrow keys that follow DECCKM")
+    func trackpadScrollSendsArrows() throws {
+        let view = RecordingTerminalView(frame: Self.frame)
+        deliver(view, "\u{1b}[?1049h\u{1b}[?1h")
+        view.scrollWheel(with: try trackpadScroll(200))
+        #expect(!view.sentText.isEmpty)
+        #expect(view.sentText.replacingOccurrences(of: "\u{1b}OA", with: "").isEmpty, "\(view.sentText.debugDescription)")
+    }
+
+    @Test("Trackpad scrolling on the normal screen moves scrollback and sends nothing")
+    func trackpadScrollMovesScrollback() throws {
+        let view = RecordingTerminalView(frame: Self.frame)
+        deliver(view, (1...100).map { "line\($0)\r\n" }.joined())
+        let bottom = view.scrollPosition
+        view.scrollWheel(with: try trackpadScroll(200))
+        #expect(view.sent.isEmpty)
+        #expect(view.scrollPosition < bottom)
+    }
+
     @Test("Arrow sequences follow DECCKM; modified arrows always use CSI")
     func arrowSequences() {
         let seq = ClickThroughTerminalView.arrowKeySequence
