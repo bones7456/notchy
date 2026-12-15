@@ -343,6 +343,25 @@ struct SwiftTermSeamTests {
         }
         // The untouched wide characters survive.
         #expect(Array(row.prefix(8)) == [2, 0, 2, 0, 2, 0, 2, 0])
+        // SwiftTerm gives continuation cells an inverted-default background,
+        // which a visible blank must not keep: that is the solid block.
+        let line = view.getTerminal().getLine(row: 0)!
+        for x in row.indices where row[x] != 0 {
+            #expect(line[x].attribute.bg != .defaultInvertedColor, "inverted background at col \(x)")
+        }
+    }
+
+    /// Right after a keystroke (scrolling Codex sends one per wheel tick)
+    /// SwiftTerm draws inside `feed` and clears the update range before
+    /// `dataReceived` gets control back, so the repair can't rely on it.
+    @Test("A split wide character is repaired when output follows a keystroke")
+    func splitWideCharacterAfterInput() {
+        let view = RecordingTerminalView(frame: Self.frame)
+        deliver(view, "\u{1b}[H肤色修饰符  👍")
+        view.send(data: [0x20][...])
+        deliver(view, "\u{1b}[1;10H ")
+        #expect(view.getTerminal().getUpdateRange() == nil, "SwiftTerm no longer draws immediately after input")
+        #expect(widths(view, row: 0, count: 10)[8...] == [1, 1])
     }
 
     /// Canary for the repair above. When this fails, SwiftTerm blanks both

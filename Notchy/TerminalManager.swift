@@ -673,7 +673,7 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     /// Writing, inserting or deleting over one half of a wide (CJK, emoji)
     /// character leaves the other half behind in SwiftTerm 1.x. A width-0
     /// continuation cell with no wide character to its left draws as a solid
-    /// foreground block, and a wide character whose continuation was
+    /// block (its background is the inverted default), and a wide character whose continuation was
     /// overwritten keeps drawing across its neighbour. xterm and iTerm2 blank
     /// both halves instead, and TUIs like Codex (ratatui) rely on that when
     /// they repaint only the changed cells. Returns whether a cell changed.
@@ -690,6 +690,15 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
             let orphanHead = width == 2 && (x + 1 >= cols || line[x + 1].width != 0)
             if orphanTail || orphanHead {
                 var blank = line[x]
+                if orphanTail {
+                    // 1.x fills continuation cells from `Buffer.curAttr`, which
+                    // never leaves `Attribute.empty` — an inverted-default
+                    // background. Kept on a visible blank, it draws as a solid
+                    // block, so take the attribute of the character to the left.
+                    var left = x - 1
+                    while left >= 0 && line[left].width == 0 { left -= 1 }
+                    blank.attribute = left >= 0 ? line[left].attribute : CharData.Null.attribute
+                }
                 blank.setValue(code: 32, size: 1)
                 line[x] = blank
                 repaired = true
@@ -703,16 +712,26 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     /// The update range counts from the live screen while `getLine` counts
     /// from the viewport, so this only runs while the two coincide; output
     /// that arrives while the user browses scrollback is left alone.
+    ///
+    /// Within a moment of user input SwiftTerm draws inside `feed` and clears
+    /// the update range before this runs — and scrolling Codex sends input on
+    /// every wheel tick. Then the whole screen is checked instead, and the
+    /// view repainted if anything changed, since the split cells were already
+    /// drawn.
     private func repairSplitWideCellsInUpdatedRows() {
         guard isAlternateScreen || isViewportAtBottom else { return }
         let terminal = getTerminal()
-        guard let range = terminal.getUpdateRange() else { return }
-        let first = max(0, range.startY), last = min(terminal.rows - 1, range.endY)
+        let range = terminal.getUpdateRange()
+        let first = max(0, range?.startY ?? 0), last = min(terminal.rows - 1, range?.endY ?? terminal.rows - 1)
         guard first <= last else { return }
+        var repaired = false
         for row in first...last {
-            if let line = terminal.getLine(row: row) {
-                Self.repairSplitWideCells(line, cols: terminal.cols)
+            if let line = terminal.getLine(row: row), Self.repairSplitWideCells(line, cols: terminal.cols) {
+                repaired = true
             }
+        }
+        if repaired && range == nil {
+            needsDisplay = true
         }
     }
 
