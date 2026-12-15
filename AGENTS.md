@@ -58,6 +58,8 @@ The SwiftUI `App` body intentionally exposes only an empty Settings scene. Runti
 
 Terminal views are cached in `TerminalManager.shared` by session UUID. `TerminalSession.generation` exists so a session can be restarted without changing its identity. If changing terminal lifecycle behavior, keep cache invalidation and SwiftUI attachment in sync.
 
+`ClickThroughTerminalView.paste(_:)` forwards an image-only clipboard (no text or file URL alongside) as Ctrl+V when Codex CLI is in the terminal's foreground process group. All other pastes go through SwiftTerm.
+
 AI agent auto-launch is marker-file based:
 
 - `CLAUDE.md` maps to `claude`.

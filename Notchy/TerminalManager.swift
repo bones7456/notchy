@@ -1,5 +1,6 @@
 import AppKit
 import SwiftTerm
+import UniformTypeIdentifiers
 
 class ClickThroughTerminalView: LocalProcessTerminalView {
     var sessionId: UUID?
@@ -218,6 +219,61 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         showDefinition(for: NSAttributedString(string: info.word), at: info.anchor)
     }
 
+    // MARK: - Image paste
+
+    /// Check the live foreground job, since the user can start or quit Codex
+    /// independently of the tab's auto-launch settings. The npm launcher can
+    /// put Node at the head of the group with the native CLI as a child.
+    var foregroundProcessNames: [String] {
+        guard process.childfd >= 0 else { return [] }
+        let group = tcgetpgrp(process.childfd)
+        guard group > 0 else { return [] }
+        let capacity = proc_listpgrppids(group, nil, 0)
+        guard capacity > 0 else { return [] }
+        var pids = [pid_t](repeating: 0, count: Int(capacity))
+        let count = pids.withUnsafeMutableBytes {
+            proc_listpgrppids(group, $0.baseAddress, Int32($0.count))
+        }
+        guard count > 0 else { return [] }
+        var name = [CChar](repeating: 0, count: 64)
+        return pids.prefix(Int(count)).compactMap { pid in
+            guard proc_name(pid, &name, UInt32(name.count)) > 0 else { return nil }
+            return String(cString: name)
+        }
+    }
+
+    /// Codex reads the image itself. Only inspect the advertised formats here.
+    var pasteboardTypes: [NSPasteboard.PasteboardType] { NSPasteboard.general.types ?? [] }
+
+    /// Image-only clipboards. A Finder file copy carries the file's icon as
+    /// TIFF, and Office/iWork copies carry a rendering of the text, so any
+    /// text or file URL alongside the image keeps the text paste.
+    var canPasteCodexImage: Bool {
+        let types = pasteboardTypes
+        guard !types.contains(.string), !types.contains(.fileURL),
+              types.contains(where: { UTType($0.rawValue)?.conforms(to: .image) == true })
+        else { return false }
+        let codexNames = ["codex", "codex-aarch64-apple-darwin", "codex-x86_64-apple-darwin"]
+        return foregroundProcessNames.contains(where: codexNames.contains)
+    }
+
+    override func paste(_ sender: Any) {
+        // Let SwiftTerm encode Ctrl+V for the active keyboard protocol, outside
+        // the bracketed paste sequences it uses for text.
+        guard canPasteCodexImage, let controlV = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .control, timestamp: 0,
+            windowNumber: window?.windowNumber ?? 0, context: nil, characters: "\u{16}",
+            charactersIgnoringModifiers: "v", isARepeat: false, keyCode: 9
+        ) else {
+            super.paste(sender)
+            return
+        }
+        // The context menu path skips the key monitor, which normally clears
+        // a stuck composing flag that would make SwiftTerm drop this key.
+        clearStaleComposingState()
+        keyDown(with: controlV)
+    }
+
     // MARK: - Right-click context menu
 
     /// Build an iTerm2-style context menu on right-click. SwiftTerm provides no
@@ -251,7 +307,7 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         copyItem.isEnabled = hasSelection
         menu.addItem(copyItem)
 
-        let canPaste = NSPasteboard.general.string(forType: .string) != nil
+        let canPaste = pasteboardTypes.contains(.string) || canPasteCodexImage
         let pasteItem = NSMenuItem(
             title: "Paste",
             action: #selector(contextPaste),

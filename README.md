@@ -92,7 +92,7 @@ switches.
 
 Right-click anywhere in a terminal for an iTerm2-style context menu:
 
-- **Copy / Paste / Select All** — Copy is enabled only when there's a selection; Paste only when the clipboard holds text.
+- **Copy / Paste / Select All** — Copy requires a selection. Paste accepts text and, while Codex CLI is in the foreground, a copied image (e.g. a screenshot); anything with text in it still pastes as text.
 - **Look Up "…"** — pops up the same system dictionary definition as force-click. Acts on the current selection, or the word under the cursor if nothing is selected.
 - **Search the Web for "…"** — opens a Google search for the selection (or the word under the cursor) in your browser.
 - **Open "…"** — appears when there's a link under the cursor (or a selected URL); opens it in your default browser.
@@ -125,6 +125,7 @@ The tab context menu (right-click a tab) also gains **Create Checkpoint** — a 
 | <kbd>Cmd</kbd>+<kbd>S</kbd> | Create a git checkpoint of the active project |
 | <kbd>Cmd</kbd>+<kbd>=</kbd> (or <kbd>Cmd</kbd>+<kbd>+</kbd>) / <kbd>Cmd</kbd>+<kbd>−</kbd> | Zoom the terminal font in / out |
 | <kbd>Cmd</kbd>+<kbd>0</kbd> | Reset the terminal font size |
+| <kbd>Cmd</kbd>+<kbd>V</kbd> | Paste text, or attach a copied image in Codex CLI |
 | <kbd>Ctrl</kbd>+<kbd>Return</kbd> | Pass Ctrl+Return through to the terminal (Claude Code: send now) instead of opening the context menu |
 | <kbd>Cmd</kbd>+<kbd>G</kbd> | Type `git status` (default quick-input binding; customizable in Settings → Quick Input) |
 

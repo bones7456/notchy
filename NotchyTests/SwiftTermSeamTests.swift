@@ -26,6 +26,10 @@ struct SwiftTermSeamTests {
     final class RecordingTerminalView: ClickThroughTerminalView {
         var sent: [UInt8] = []
         var sentText: String { String(decoding: sent, as: UTF8.self) }
+        var clipboardTypes: [NSPasteboard.PasteboardType] = []
+        var jobNames: [String] = []
+        override var pasteboardTypes: [NSPasteboard.PasteboardType] { clipboardTypes }
+        override var foregroundProcessNames: [String] { jobNames }
 
         override func send(source: TerminalView, data: ArraySlice<UInt8>) {
             sent.append(contentsOf: data)
@@ -324,7 +328,73 @@ struct SwiftTermSeamTests {
         #expect(screenContains(view, "id=\(id.uuidString) term=xterm-256color"))
     }
 
+    @Test("Foreground lookup finds a launcher's child and forgets it after exit")
+    func foregroundProcessGroup() async throws {
+        let view = makeView()
+        defer { view.terminate() }
+        #expect(view.foregroundProcessNames.isEmpty)
+        // Job control gives the launcher its own foreground group. The child
+        // reading input is in that same group, as with an npm launch.
+        run("set -m; /bin/sh -c 'cat; echo EXITED'; sleep 30", in: view)
+        try await waitUntil("cat in foreground") { view.foregroundProcessNames.contains("cat") }
+        #expect(view.foregroundProcessNames.count >= 2)
+        view.process.send(data: [0x04]) // EOF
+        try await waitUntil("cat exit") { screenContains(view, "EXITED") }
+        #expect(!view.foregroundProcessNames.contains("cat"))
+    }
+
     // MARK: - Keyboard input
+
+    @Test("Paste sends Ctrl+V for images only while Codex is in the foreground")
+    func codexImagePaste() {
+        let view = RecordingTerminalView(frame: Self.frame)
+        view.jobNames = ["codex"]
+        view.clipboardTypes = [.png]
+        feed(view, "\u{1b}[?2004h") // bracketed paste must not wrap Ctrl+V
+        view.paste(view)
+        #expect(view.sent == [0x16])
+
+        view.sent = []
+        view.jobNames = ["node", "codex"]
+        view.clipboardTypes = [.tiff]
+        feed(view, "\u{1b}[>1u")
+        view.paste(view)
+        #expect(view.sentText == "\u{1b}[118;5u")
+    }
+
+    @Test("Image paste gets through a composing flag the IME left stuck")
+    func codexImagePasteAfterEmptiedPreedit() {
+        let view = RecordingTerminalView(frame: Self.frame)
+        view.jobNames = ["codex"]
+        view.clipboardTypes = [.png]
+        feed(view, "\u{1b}[>1u")
+        view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        view.setMarkedText("", selectedRange: NSRange(location: 0, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        view.paste(view) // context menu: no key monitor ran first
+        #expect(view.sentText == "\u{1b}[118;5u")
+    }
+
+    @Test("Text, file URLs, and other foreground jobs keep SwiftTerm paste")
+    func defaultPaste() {
+        let view = RecordingTerminalView(frame: Self.frame)
+        view.jobNames = ["codex"]
+        view.clipboardTypes = [.string]
+        #expect(!view.canPasteCodexImage)
+        view.clipboardTypes = [.fileURL]
+        #expect(!view.canPasteCodexImage)
+        // Finder file copy: URL, name, and the file's icon.
+        view.clipboardTypes = [.fileURL, .string, .tiff]
+        #expect(!view.canPasteCodexImage)
+        // Office/iWork copy: the text plus a rendering of it.
+        view.clipboardTypes = [.rtf, .string, .png]
+        #expect(!view.canPasteCodexImage)
+
+        view.clipboardTypes = [.png]
+        view.jobNames = ["claude"]
+        #expect(!view.canPasteCodexImage)
+        view.jobNames = ["zsh"]
+        #expect(!view.canPasteCodexImage)
+    }
 
     @Test("Arrow sequences follow DECCKM; modified arrows always use CSI")
     func arrowSequences() {
