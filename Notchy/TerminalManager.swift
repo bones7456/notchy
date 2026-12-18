@@ -7,6 +7,7 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     private var keyMonitor: Any?
     private var statusTimer: Timer?
     private(set) var hasNewData = false
+    private var codexStatusTimer = CodexStatusTimer()
     private var selectionCopyDebounceTimer: Timer?
 
     // Tracks the pressure stage of the in-flight click so we fire the
@@ -562,7 +563,11 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     private func startStatusTimer() {
         let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in
             guard let self, let id = self.sessionId else { return }
-            guard self.hasNewData else { return }
+            // A Codex status row read as working only while its timer ticks.
+            // If Codex freezes, no output arrives to say the ticking stopped,
+            // so look again once the last tick has gone stale.
+            let codexTickExpired = self.codexStatusTimer.expiresAt.map { Date() >= $0 } ?? false
+            guard self.hasNewData || codexTickExpired else { return }
             if SessionStore.shared.hookIsAuthoritative(for: id) {
                 // Only a fresh working signal may break the window. Codex has no
                 // "started" hook, so a turn begun right after a completion would
@@ -904,7 +909,9 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     private func evaluateStatus(for id: UUID, onlyWorking: Bool = false) -> Bool {
         guard let visibleText = extractVisibleText() else { return false }
         let fullText = extractFullVisibleText() ?? visibleText
-        let newStatus = TerminalStatusClassifier.classify(visible: visibleText, full: fullText)
+        let newStatus = TerminalStatusClassifier.classify(
+            visible: visibleText, full: fullText, codexTimer: &codexStatusTimer
+        )
         if onlyWorking, newStatus != .working { return false }
 
         if !SessionStore.shared.sessions.contains(where: {$0.id == id && $0.terminalStatus == newStatus}) {
