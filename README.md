@@ -92,7 +92,7 @@ switches.
 
 Right-click anywhere in a terminal for an iTerm2-style context menu:
 
-- **Copy / Paste / Select All** — Copy requires a selection. Paste accepts text and, while Codex CLI is in the foreground, a copied image (e.g. a screenshot); anything with text in it still pastes as text.
+- **Copy / Paste / Select All** — Copy requires a selection. Paste accepts text and, while Codex CLI is in the foreground, a copied image (e.g. a screenshot, or a picture copied from WeChat); anything with text in it still pastes as text.
 - **Look Up "…"** — pops up the same system dictionary definition as force-click. Acts on the current selection, or the word under the cursor if nothing is selected.
 - **Search the Web for "…"** — opens a Google search for the selection (or the word under the cursor) in your browser.
 - **Open "…"** — appears when there's a link under the cursor (or a selected URL); opens it in your default browser.

@@ -104,7 +104,7 @@ The two agents install very differently:
 
 **Terminal embedding**: `TerminalManager` (singleton) owns a `[UUID: LocalProcessTerminalView]` dictionary. Terminals are created on demand, spawning the user's login shell, then sending `cd <project-dir> && clear` followed by the detected agent command (`claude` or `codex`) when a supported marker file is present. `TerminalSessionView` is an `NSViewRepresentable` that attaches/detaches the terminal view to a container based on the active session ID.
 
-**Image paste**: Cmd+V and the context menu use `ClickThroughTerminalView.paste(_:)`. When the clipboard holds only an image (no text, no file URL — a Finder file copy carries the file's icon as TIFF, Office/iWork copies carry a rendering of the text) and Codex CLI is in the terminal's foreground process group, SwiftTerm encodes Ctrl+V so Codex can read the image. All other pastes follow SwiftTerm's default behavior.
+**Image paste**: Cmd+V and the context menu use `ClickThroughTerminalView.paste(_:)`. When the clipboard holds an image and no text (Finder file copies carry the file name, Office/iWork copies carry the text) and Codex CLI is in the terminal's foreground process group, SwiftTerm encodes Ctrl+V so Codex can read the image. If there is a file URL, as in a WeChat image copy, the file's extension decides, because the TIFF next to it may be only an icon. All other pastes follow SwiftTerm's default behavior.
 
 **AI agent auto-launch**: `AgentKind.detect(in:)` chooses the assistant from marker files and settings. `CLAUDE.md` maps to `claude`, `AGENTS.md` maps to `codex`, and `SettingsManager.preferredAgent` breaks ties when both markers are present and both integrations are enabled.
 

@@ -226,16 +226,26 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     /// Codex reads the image itself. Only inspect the advertised formats here.
     var pasteboardTypes: [NSPasteboard.PasteboardType] { NSPasteboard.general.types ?? [] }
 
-    /// Image-only clipboards. A Finder file copy carries the file's icon as
-    /// TIFF, and Office/iWork copies carry a rendering of the text, so any
-    /// text or file URL alongside the image keeps the text paste.
+    var pasteboardFileURLs: [URL] {
+        NSPasteboard.general.readObjects(
+            forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    /// Clipboards with an image and no text. Finder file copies carry the file
+    /// name and Office/iWork copies carry the text, so those keep the text paste.
+    ///
+    /// WeChat copies an image as a file URL plus TIFF. With a file URL present
+    /// the TIFF may be just the file's icon, so the file decides. Judge it by
+    /// name: opening a file in another app's container raises a privacy prompt.
     var canPasteCodexImage: Bool {
         let types = pasteboardTypes
-        guard !types.contains(.string), !types.contains(.fileURL),
-              types.contains(where: { UTType($0.rawValue)?.conforms(to: .image) == true })
-        else { return false }
+        guard !types.contains(.string) else { return false }
         let codexNames = ["codex", "codex-aarch64-apple-darwin", "codex-x86_64-apple-darwin"]
-        return foregroundProcessNames.contains(where: codexNames.contains)
+        guard foregroundProcessNames.contains(where: codexNames.contains) else { return false }
+        let contents = types.contains(.fileURL)
+            ? pasteboardFileURLs.map { UTType(filenameExtension: $0.pathExtension) }
+            : types.map { UTType($0.rawValue) }
+        return contents.contains { $0?.conforms(to: .image) == true }
     }
 
     override func paste(_ sender: Any) {

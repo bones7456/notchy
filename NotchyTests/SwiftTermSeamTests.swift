@@ -38,8 +38,10 @@ struct SwiftTermSeamTests {
     /// bytes have to be read back at the receiving end.
     final class RecordingTerminalView: ClickThroughTerminalView {
         var clipboardTypes: [NSPasteboard.PasteboardType] = []
+        var clipboardFiles: [String] = []
         var jobNames: [String] = []
         override var pasteboardTypes: [NSPasteboard.PasteboardType] { clipboardTypes }
+        override var pasteboardFileURLs: [URL] { clipboardFiles.map { URL(fileURLWithPath: $0) } }
         override var foregroundProcessNames: [String] { jobNames }
 
         private let log = FileManager.default.temporaryDirectory
@@ -534,6 +536,12 @@ struct SwiftTermSeamTests {
             feed(view, "\u{1b}[>1u")
             view.paste(view)
             try await expectSent("\u{1b}[118;5u", by: view)
+
+            // WeChat image copy: a temporary file plus the bitmap, no text.
+            view.clipboardTypes = [.fileURL, .tiff]
+            view.clipboardFiles = ["/tmp/copied.jpg"]
+            view.paste(view)
+            try await expectSent("\u{1b}[118;5u", by: view)
         }
     }
 
@@ -556,16 +564,19 @@ struct SwiftTermSeamTests {
         }
     }
 
-    @Test("Text, file URLs, and other foreground jobs keep SwiftTerm paste")
+    @Test("Text, other files, and other foreground jobs keep SwiftTerm paste")
     func defaultPaste() {
         let view = RecordingTerminalView(frame: Self.frame)
         view.jobNames = ["codex"]
         view.clipboardTypes = [.string]
         #expect(!view.canPasteCodexImage)
-        view.clipboardTypes = [.fileURL]
+        // A file that isn't an image; the TIFF is its icon.
+        view.clipboardTypes = [.fileURL, .tiff]
+        view.clipboardFiles = ["/tmp/report.pdf"]
         #expect(!view.canPasteCodexImage)
         // Finder file copy: URL, name, and the file's icon.
         view.clipboardTypes = [.fileURL, .string, .tiff]
+        view.clipboardFiles = ["/tmp/photo.png"]
         #expect(!view.canPasteCodexImage)
         // Office/iWork copy: the text plus a rendering of it.
         view.clipboardTypes = [.rtf, .string, .png]
