@@ -524,13 +524,13 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
 
     /// Replicates SwiftTerm's internal cell-dimension math (which isn't part
     /// of its public API) so column/row hit-testing lines up with what's drawn.
-    private func cellDimensions() -> CGSize {
+    func cellDimensions() -> CGSize {
         let ctFont = font as CTFont
         let height = ceil(CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont))
         let glyph = font.glyph(withName: "W")
         let width = font.advancement(forGlyph: glyph).width
         let scale = window?.backingScaleFactor ?? 2
-        return CGSize(width: max(1, ceil(width * scale) / scale),
+        return CGSize(width: max(1, (width * scale).rounded() / scale),
                       height: max(1, ceil(height * scale) / scale))
     }
 

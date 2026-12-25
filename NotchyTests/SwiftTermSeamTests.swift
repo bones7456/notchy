@@ -238,6 +238,17 @@ struct SwiftTermSeamTests {
         #expect(view.expandToken(row: 0, col: 2, allowed: ClickThroughTerminalView.wordCharacters) == nil)
     }
 
+    /// Half a point per column adds up to several columns at the right edge.
+    @Test("Cell size matches SwiftTerm's grid", arguments: [10, 11, 12, 13, 14, 15, 16, 17, 18])
+    func cellSizeMatchesGrid(fontSize: Int) {
+        let view = makeView()
+        view.scrollerStyle = .overlay // a legacy scroller adds to the grid's width
+        view.font = .monospacedSystemFont(ofSize: CGFloat(fontSize), weight: .regular)
+        let grid = view.getOptimalFrameSize(), cell = view.cellDimensions()
+        #expect(cell.width * CGFloat(view.terminalSize.cols) == grid.width)
+        #expect(cell.height * CGFloat(view.terminalSize.rows) == grid.height)
+    }
+
     // MARK: - Mouse
 
     @Test("A selection starting on a wide character's right half copies that character",
