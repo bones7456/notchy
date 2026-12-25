@@ -782,6 +782,17 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         }
     }
 
+    // MARK: - Colors
+
+    /// The terminal is dark whatever the system setting. Its appearance has to
+    /// say so too: SwiftTerm draws the scroll knob in `labelColor`, which is
+    /// black, and so invisible here, while the system is in light mode.
+    func useDarkColors() {
+        appearance = NSAppearance(named: .darkAqua)
+        nativeBackgroundColor = NSColor(white: 0.05, alpha: 1.0)
+        nativeForegroundColor = NSColor(white: 0.95, alpha: 1.0)
+    }
+
     // MARK: - Repainting
 
     /// Repaint the whole view on the first display pass after any pause.
@@ -985,8 +996,7 @@ class TerminalManager: NSObject, LocalProcessTerminalViewDelegate {
         terminal.processDelegate = self
 
         terminal.font = makeTerminalFont(size: SettingsManager.shared.terminalFontSize)
-        terminal.nativeBackgroundColor = NSColor(white: 0.05, alpha: 1.0)
-        terminal.nativeForegroundColor = NSColor(white: 0.95, alpha: 1.0)
+        terminal.useDarkColors()
         terminal.changeScrollback(SettingsManager.shared.terminalBufferSize)
 
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"

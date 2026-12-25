@@ -651,6 +651,21 @@ struct SwiftTermSeamTests {
         }
     }
 
+    /// SwiftTerm draws the scroll knob in `labelColor`: black on our black
+    /// background if the view took its appearance from a light-mode window.
+    @Test("The terminal stays dark in a light-mode window")
+    func staysDarkInLightMode() {
+        let view = makeView()
+        let window = NSWindow(contentRect: Self.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = view
+        #expect(view.effectiveAppearance.name == .aqua)
+        view.useDarkColors()
+        #expect(view.effectiveAppearance.name == .darkAqua)
+    }
+
     @Test("Arrow sequences follow DECCKM; modified arrows always use CSI")
     func arrowSequences() {
         let seq = ClickThroughTerminalView.arrowKeySequence
