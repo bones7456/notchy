@@ -374,6 +374,16 @@ struct SwiftTermSeamTests {
         try await waitUntil("new-data flag") { view.hasNewData }
     }
 
+    /// A new tab types its `cd … && claude` without waiting for the shell.
+    @Test("Input sent right after launch reaches the shell")
+    func inputRightAfterLaunch() async throws {
+        let view = makeView()
+        run("read line; echo GOT:$line; sleep 5", in: view)
+        view.send(txt: "hello\r")
+        defer { view.terminate() }
+        try await waitUntil("echoed line") { screenContains(view, "GOT:hello") }
+    }
+
     /// Closing a tab only drops its view (`TerminalManager.destroyTerminal`).
     @Test("Releasing the view ends its shell")
     func releasingViewEndsShell() async throws {
