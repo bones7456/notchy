@@ -508,10 +508,10 @@
 /* Begin XCRemoteSwiftPackageReference section */
 		BD0000010000000000000001 /* XCRemoteSwiftPackageReference "SwiftTerm" */ = {
 			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/migueldeicaza/SwiftTerm.git";
+			repositoryURL = "https://github.com/bones7456/SwiftTerm.git";
 			requirement = {
-				kind = exactVersion;
-				version = 1.19.0;
+				kind = revision;
+				revision = 0077e740afa471cb474b3100a23c72d36754aace;
 			};
 		};
 		BD0000040000000000000004 /* XCRemoteSwiftPackageReference "Sparkle" */ = {

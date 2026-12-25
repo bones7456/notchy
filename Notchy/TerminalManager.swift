@@ -1,14 +1,22 @@
 import AppKit
 import SwiftTerm
 import UniformTypeIdentifiers
+import os
 
 class ClickThroughTerminalView: LocalProcessTerminalView {
     var sessionId: UUID?
     private var keyMonitor: Any?
     private var statusTimer: Timer?
-    private(set) var hasNewData = false
     private var codexStatusTimer = CodexStatusTimer()
-    private var selectionCopyDebounceTimer: Timer?
+
+    /// Whether process output arrived since the status timer last looked.
+    /// Raised on SwiftTerm's I/O thread (see `observeProcessOutput`) and read
+    /// on the main thread, hence the lock.
+    private(set) var hasNewData: Bool {
+        get { newDataFlag.withLock { $0 } }
+        set { newDataFlag.withLock { $0 = newValue } }
+    }
+    private let newDataFlag = OSAllocatedUnfairLock(initialState: false)
 
     // Tracks the pressure stage of the in-flight click so we fire the
     // dictionary lookup exactly once on the transition into the deep-click
@@ -22,19 +30,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     private var pendingSearchText: String?
     private var pendingURL: URL?
     private var pendingCWD: String?
-
-    // The buffer row of the live bottom (SwiftTerm's `yBase`, which it keeps
-    // internal). Status detection reads the grid from this row so it sees the
-    // latest output even while the user is browsing scrollback.
-    //
-    // We snapshot it from `yDisp` on every chunk that arrives while the
-    // viewport is at the bottom — the one moment the two are equal. Recording
-    // on *every* such chunk (rather than only when yDisp moved) matters: once
-    // the scrollback fills up, `Terminal.scroll` stops advancing yBase and
-    // recycles lines instead, so yDisp never changes again and a value that
-    // went stale — from a resize, a font change, or a spell in scrollback —
-    // would otherwise never be corrected.
-    private var latestYBase: Int = 0
 
     // SwiftTerm's NSTextInputClient implementation drops marked (preedit)
     // text on the floor, so IME users only see the candidate window and
@@ -61,24 +56,22 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
 
     // MARK: - SwiftTerm terminal state
 
-    // Mode reads go through these instead of `getTerminal()` at each call
-    // site. SwiftTerm 2.0 removes `getTerminal()` (see its MigratingFrom1To2
-    // guide); `terminalInputStateSnapshot()` carries all four there.
-    // `SwiftTermSeamTests` pins what each one reports.
+    // SwiftTerm parses on its own I/O thread and only hands out copies of the
+    // terminal's state. `SwiftTermSeamTests` pins what each of these reports.
 
     var terminalSize: (cols: Int, rows: Int) {
-        let terminal = getTerminal()
-        return (terminal.cols, terminal.rows)
+        let size = terminalDimensions
+        return (size.cols, size.rows)
     }
 
     /// DECCKM (`ESC [ ? 1 h`): arrows must be sent as SS3 (`ESC O A`).
-    var usesApplicationCursor: Bool { getTerminal().applicationCursor }
+    var usesApplicationCursor: Bool { terminalInputStateSnapshot()?.applicationCursor ?? false }
 
     /// Whether a full-screen app (vim, less, htop) switched to the alternate screen.
-    var isAlternateScreen: Bool { getTerminal().isCurrentBufferAlternate }
+    var isAlternateScreen: Bool { terminalInputStateSnapshot()?.isAlternateBuffer ?? false }
 
     /// Whether the foreground app asked for mouse events (`ESC [ ? 1000 h` and friends).
-    var appRequestsMouseEvents: Bool { getTerminal().mouseMode != .off }
+    var appRequestsMouseEvents: Bool { (terminalInputStateSnapshot()?.mouseMode ?? .off) != .off }
 
     /// The bytes for an arrow key: `direction` is the final byte (A up, B down,
     /// C right, D left). Unmodified arrows follow DECCKM; modified ones always
@@ -144,11 +137,12 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     /// characters all belong to `allowed`. Returns the joined text and the
     /// starting column, or nil if the clicked cell itself is not in `allowed`.
     func expandToken(row: Int, col: Int, allowed: CharacterSet) -> (text: String, startCol: Int)? {
-        let terminal = getTerminal()
-        let (cols, _) = terminal.getDims()
+        guard let rows = terminalContentSnapshot(region: .viewport)?.rows,
+              rows.indices.contains(row) else { return nil }
+        let cells = rows[row].cells
 
         func tokenChar(at c: Int) -> Character? {
-            guard let ch = terminal.getCharacter(col: c, row: row) else { return nil }
+            guard cells.indices.contains(c), !cells[c].isBlank, let ch = cells[c].text.first else { return nil }
             for scalar in ch.unicodeScalars where !allowed.contains(scalar) {
                 return nil
             }
@@ -158,15 +152,11 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         guard tokenChar(at: col) != nil else { return nil }
 
         var startCol = col
-        while startCol > 0, tokenChar(at: startCol - 1) != nil { startCol -= 1 }
+        while tokenChar(at: startCol - 1) != nil { startCol -= 1 }
         var endCol = col
-        while endCol < cols - 1, tokenChar(at: endCol + 1) != nil { endCol += 1 }
+        while tokenChar(at: endCol + 1) != nil { endCol += 1 }
 
-        var text = ""
-        for c in startCol...endCol {
-            text.append(terminal.getCharacter(col: c, row: row) ?? " ")
-        }
-        return (text, startCol)
+        return (String((startCol...endCol).compactMap(tokenChar)), startCol)
     }
 
     /// Resolve the word under `windowPoint` plus the screen anchor where its
@@ -268,9 +258,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
             super.paste(sender)
             return
         }
-        // The context menu path skips the key monitor, which normally clears
-        // a stuck composing flag that would make SwiftTerm drop this key.
-        clearStaleComposingState()
         keyDown(with: controlV)
     }
 
@@ -446,23 +433,60 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     /// `path/to/File.swift:12` (or `:12:5`) references agents print
     /// constantly — and those are relative to the shell's cwd, which only
     /// this app can resolve (via proc_pidinfo on the shell process).
-    override func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-        if let url = URL(string: link), url.scheme != nil {
-            NSWorkspace.shared.open(url)
-            return
+    ///
+    /// This has to be the `request:` variant. The `link:params:` one only sees
+    /// links SwiftTerm's own policy approved, already turned into URLs: a path
+    /// relative to the shell never gets that far, and a line number is gone.
+    override func requestOpenLink(source: TerminalView, request: TerminalLinkRequest) {
+        if let target = linkTarget(for: request.link) {
+            open(target)
         }
+    }
+
+    /// Whether the pointer turns into a hand over a link: exactly when
+    /// `requestOpenLink` would open it. SwiftTerm's default asks its own
+    /// policy, which doesn't know the shell's directory.
+    override func pointerShowsHand(overLink link: String, isExplicit: Bool) -> Bool {
+        linkTarget(for: link) != nil
+    }
+
+    enum LinkTarget: Equatable {
+        case file(path: String, line: Int?)
+        case url(URL)
+    }
+
+    /// What a link points at, or nil if there is nothing to open. Files come
+    /// first because `main.swift:12` also parses as a URL whose scheme is
+    /// `main.swift`.
+    func linkTarget(for link: String) -> LinkTarget? {
         // A path that exists exactly as printed (colons and all) wins over
         // the line-number interpretation.
         if let path = resolveExistingPath(link) {
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
-            return
+            return .file(path: path, line: nil)
         }
-        guard let (rawPath, line) = splitTrailingLineNumber(from: link),
-              let path = resolveExistingPath(rawPath)
-        else { return }
-        if !openInXcode(path: path, line: line) {
+        if let (rawPath, line) = splitTrailingLineNumber(from: link),
+           let path = resolveExistingPath(rawPath) {
+            return .file(path: path, line: line)
+        }
+        if let url = URL(string: link), url.scheme != nil {
+            return .url(url)
+        }
+        return nil
+    }
+
+    func open(_ target: LinkTarget) {
+        switch target {
+        case .url(let url):
+            NSWorkspace.shared.open(url)
+        case .file(let path, let line):
+            if let line, openInXcode(path: path, line: line) { return }
             NSWorkspace.shared.open(URL(fileURLWithPath: path))
         }
+    }
+
+    /// Where the shell currently is, for resolving relative paths.
+    var shellDirectory: String? {
+        sessionId.flatMap { TerminalManager.shared.currentWorkingDirectory(for: $0) }
     }
 
     /// Expands `~`, resolves relative paths against the shell's current
@@ -470,9 +494,7 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     private func resolveExistingPath(_ raw: String) -> String? {
         var path = NSString(string: raw).expandingTildeInPath
         if !path.hasPrefix("/") {
-            guard let sessionId,
-                  let cwd = TerminalManager.shared.currentWorkingDirectory(for: sessionId)
-            else { return nil }
+            guard let cwd = shellDirectory else { return nil }
             path = NSString(string: cwd).appendingPathComponent(path)
         }
         path = NSString(string: path).standardizingPath
@@ -528,6 +550,7 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         // stage 2 (force click), which drives the dictionary lookup.
         pressureConfiguration = NSPressureConfiguration(pressureBehavior: .primaryDeepClick)
         installArrowKeyMonitor()
+        observeProcessOutput()
         startStatusTimer()
     }
 
@@ -538,6 +561,7 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         // stage 2 (force click), which drives the dictionary lookup.
         pressureConfiguration = NSPressureConfiguration(pressureBehavior: .primaryDeepClick)
         installArrowKeyMonitor()
+        observeProcessOutput()
         startStatusTimer()
     }
 
@@ -552,14 +576,21 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         preeditPanel?.orderOut(nil)
     }
 
+    /// SwiftTerm parses process output on its I/O thread and calls back there
+    /// after each batch, so the handler only raises a flag for the status timer.
+    private func observeProcessOutput() {
+        setProcessOutputHandler { [newDataFlag] in
+            newDataFlag.withLock { $0 = true }
+        }
+    }
+
     /// Periodically re-evaluate terminal status on the main thread, but only
-    /// on ticks where `dataReceived` has signaled new output. Polling (rather
-    /// than firing directly from `dataReceived`) avoids two problems: (a) a
-    /// fast-updating spinner like Codex's would starve a trailing-edge
-    /// debounce so it never fires, and (b) SwiftTerm's `Terminal` is
-    /// main-thread-only — reading cells off a background queue can return
-    /// partial or stale data. The `hasNewData` gate keeps idle ticks free so
-    /// we don't walk the whole cell grid every 300ms forever.
+    /// on ticks where `observeProcessOutput` has signaled new output. Polling
+    /// (rather than evaluating per output batch) keeps a fast-updating spinner
+    /// like Codex's from starving a trailing-edge debounce so it never fires,
+    /// and keeps the work off SwiftTerm's I/O thread. The `hasNewData` gate
+    /// keeps idle ticks free so we don't walk the whole cell grid every 300ms
+    /// forever.
     private func startStatusTimer() {
         let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in
             guard let self, let id = self.sessionId else { return }
@@ -579,8 +610,14 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
                 // raises no hook event, so "Interrupted" printed inside the
                 // window would be lost and the session would stay .working
                 // forever — holding the sleep assertion with it.
-                if self.evaluateStatus(for: id, onlyWorking: true) {
-                    self.hasNewData = false
+                //
+                // It's lowered before the screen is read and raised again
+                // afterwards, because output keeps arriving on another thread:
+                // lowering it last could drop a batch the read didn't see.
+                let hadNewData = self.hasNewData
+                self.hasNewData = false
+                if !self.evaluateStatus(for: id, onlyWorking: true), hadNewData {
+                    self.hasNewData = true
                 }
                 return
             }
@@ -598,8 +635,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     private func installArrowKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self, self.window?.firstResponder === self else { return event }
-
-            self.clearStaleComposingState()
 
             // User-defined quick-input shortcuts (Settings → Quick Input). Checked
             // first so a user can bind any combo; unconfigured rows and pairs
@@ -663,126 +698,14 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         }
     }
 
-    /// SwiftTerm sets its kitty "composing" flag in setMarkedText even when the
-    /// IME clears the marked text (e.g. pinyin typed then deleted), and only
-    /// resets it on the next insertText. While stuck, the kitty encoder drops
-    /// every key, so Ctrl+C falls through to interpretKeyEvents and dies as
-    /// "noop:". Nothing is composing without marked text, so reset it. Fixed
-    /// upstream in SwiftTerm 9fc2d2f (2.0 line only) — drop this once on it.
-    func clearStaleComposingState() {
-        if !hasMarkedText() {
-            unmarkText()
-        }
-    }
-
-    /// Writing, inserting or deleting over one half of a wide (CJK, emoji)
-    /// character leaves the other half behind in SwiftTerm 1.x. A width-0
-    /// continuation cell with no wide character to its left draws as a solid
-    /// block (its background is the inverted default), and a wide character whose continuation was
-    /// overwritten keeps drawing across its neighbour. xterm and iTerm2 blank
-    /// both halves instead, and TUIs like Codex (ratatui) rely on that when
-    /// they repaint only the changed cells. Returns whether a cell changed.
-    /// Fixed upstream in SwiftTerm 2.0 (`repairSeamsForWrite`/`repairWideSeam`,
-    /// not backported to 1.x) — drop this once on it.
-    @discardableResult
-    static func repairSplitWideCells(_ line: BufferLine, cols: Int) -> Bool {
-        let cols = min(cols, line.count)
-        var repaired = false
-        var x = 0
-        while x < cols {
-            let width = line[x].width
-            let orphanTail = width == 0 && (x == 0 || line[x - 1].width != 2)
-            let orphanHead = width == 2 && (x + 1 >= cols || line[x + 1].width != 0)
-            if orphanTail || orphanHead {
-                var blank = line[x]
-                if orphanTail {
-                    // 1.x fills continuation cells from `Buffer.curAttr`, which
-                    // never leaves `Attribute.empty` — an inverted-default
-                    // background. Kept on a visible blank, it draws as a solid
-                    // block, so take the attribute of the character to the left.
-                    var left = x - 1
-                    while left >= 0 && line[left].width == 0 { left -= 1 }
-                    blank.attribute = left >= 0 ? line[left].attribute : CharData.Null.attribute
-                }
-                blank.setValue(code: 32, size: 1)
-                line[x] = blank
-                repaired = true
-            }
-            x += width == 2 && !orphanHead ? 2 : 1
-        }
-        return repaired
-    }
-
-    /// Runs `repairSplitWideCells` over the rows SwiftTerm is about to redraw.
-    /// The update range counts from the live screen while `getLine` counts
-    /// from the viewport, so this only runs while the two coincide; output
-    /// that arrives while the user browses scrollback is left alone.
-    ///
-    /// Within a moment of user input SwiftTerm draws inside `feed` and clears
-    /// the update range before this runs — and scrolling Codex sends input on
-    /// every wheel tick. Then the whole screen is checked instead, and the
-    /// view repainted if anything changed, since the split cells were already
-    /// drawn.
-    private func repairSplitWideCellsInUpdatedRows() {
-        guard isAlternateScreen || isViewportAtBottom else { return }
-        let terminal = getTerminal()
-        let range = terminal.getUpdateRange()
-        let first = max(0, range?.startY ?? 0), last = min(terminal.rows - 1, range?.endY ?? terminal.rows - 1)
-        guard first <= last else { return }
-        var repaired = false
-        for row in first...last {
-            if let line = terminal.getLine(row: row), Self.repairSplitWideCells(line, cols: terminal.cols) {
-                repaired = true
-            }
-        }
-        if repaired && range == nil {
-            needsDisplay = true
-        }
-    }
-
-    /// A drag that starts on the right half of a wide (CJK) character puts the
-    /// selection's leading edge on that character's continuation cell. SwiftTerm
-    /// highlights the character but its text extraction skips the continuation
-    /// cell along with the character, so the copy loses it. Moving the edge onto
-    /// the character's first cell makes the copy match the highlight. Returns
-    /// whether it moved the selection. A leading edge scrolled off screen is
-    /// left alone — `getLine` only reaches visible rows.
-    @discardableResult
-    func snapSelectionOffWideCharTail() -> Bool {
-        guard selectionActive else { return false }
-        let start = selection.start, end = selection.end
-        let order = Position.compare(start, end)
-        guard order != .equal else { return false }
-        let leading = order == .before ? start : end
-        guard leading.col > 0 else { return false }
-        let terminal = getTerminal()
-        guard let line = terminal.getLine(row: leading.row - terminal.buffer.yDisp),
-              line[leading.col].width == 0, line[leading.col - 1].width == 2 else { return false }
-        let snapped = Position(col: leading.col - 1, row: leading.row)
-        if order == .before {
-            selection.setSelection(start: snapped, end: end)
-        } else {
-            selection.setSelection(start: start, end: snapped)
-        }
-        return true
-    }
-
-    /// iTerm2-style "copy on selection": when the selection settles after a
-    /// mouse drag, write the selected text to the system pasteboard. SwiftTerm
-    /// fires selectionChanged for every drag extension, so we debounce ~80ms
-    /// and only act once the gesture is quiet. Empty selections (single click,
-    /// deselection) leave the clipboard untouched.
-    override func selectionChanged(source: Terminal) {
-        // Snapping re-enters this method through setSelection, which does the rest.
-        if snapSelectionOffWideCharTail() { return }
-        super.selectionChanged(source: source)
+    /// iTerm2-style "copy on selection": write the selected text to the system
+    /// pasteboard. SwiftTerm calls this once per gesture — on mouse up after a
+    /// drag, on a double or triple click, on Select All — and never for an
+    /// empty selection, so a plain click leaves the clipboard untouched.
+    override func selectionFinished(source: TerminalView) {
+        super.selectionFinished(source: source)
         guard SettingsManager.shared.selectionCopyEnabled else { return }
-        selectionCopyDebounceTimer?.invalidate()
-        selectionCopyDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            guard self.selectedRange().length > 0 else { return }
-            self.copy(self)
-        }
+        copy(self)
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -798,43 +721,18 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         return true
     }
 
-    /// Returns all visible lines from the terminal buffer.
+    /// Returns all lines of the live screen, one character per cell.
+    ///
+    /// `.history` with no scrollback rows is the live screen even while the
+    /// user has scrolled up; `.viewport` would be the stale frame they are
+    /// looking at, and the status detector would freeze on it.
     private func extractAllLines() -> [String]? {
-        let terminal = getTerminal()
-        guard terminal.rows >= 20 else { return nil }
-
-        // getCharacter reads via getLine which indexes `buffer.lines[row + yDisp]`,
-        // so it returns whatever the viewport is currently looking at. If the
-        // user has scrolled up to browse scrollback we still need to read the
-        // live bottom — otherwise the status detector would freeze on the
-        // stale frame the user is viewing. Swap yDisp to the tracked yBase
-        // for the duration of the read, then restore. This runs on the main
-        // thread; the setter has no side effects (no refresh, no redraw), so
-        // nothing else can observe the temporary value.
-        // The alternate screen has no scrollback, so its viewport is always the
-        // live screen — and latestYBase belongs to the normal buffer anyway.
-        let buffer = terminal.buffer
-        let savedYDisp = buffer.yDisp
-        let needsSwap = !isAlternateScreen && savedYDisp != latestYBase
-        if needsSwap {
-            buffer.yDisp = latestYBase
+        guard terminalSize.rows >= 20,
+              let screen = terminalContentSnapshot(region: .history(maximumScrollbackRows: 0))
+        else { return nil }
+        return screen.rows.map { row in
+            row.cells.map { $0.isBlank ? " " : $0.text }.joined()
         }
-        defer {
-            if needsSwap {
-                buffer.yDisp = savedYDisp
-            }
-        }
-
-        var lineTexts: [String] = []
-        for row in 0..<terminal.rows {
-            var line = ""
-            for col in 0..<terminal.cols {
-                let ch = terminal.getCharacter(col: col, row: row) ?? " "
-                line.append(ch == "\u{0}" ? " " : ch)
-            }
-            lineTexts.append(line)
-        }
-        return lineTexts
     }
 
     /// Returns the last 20 non-blank lines from the given lines, joined by newlines.
@@ -862,43 +760,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     func extractFullVisibleText() -> String? {
         guard let lineTexts = extractAllLines() else { return nil }
         return relevantText(from: lineTexts)
-    }
-
-    override func dataReceived(slice: ArraySlice<UInt8>) {
-        // SwiftTerm's feedPrepare()/linefeed() clear the active selection on
-        // every incoming chunk, but only when allowMouseReporting is true.
-        // When the foreground app never requested mouse events (claude/codex
-        // leave mouseMode off), reporting is inert anyway, so disable it to
-        // keep the user's selection alive while output streams. TUIs that do
-        // request mouse events (vim with mouse=a, htop) flip mouseMode on and
-        // get reporting back on the next chunk.
-        allowMouseReporting = appRequestsMouseEvents
-
-        super.dataReceived(slice: slice)
-        hasNewData = true
-        repairSplitWideCellsInUpdatedRows()
-
-        // Re-read the buffer: super may have switched buffers (entering or
-        // leaving vim via \e[?1049h/l). The alternate buffer's yDisp is
-        // unrelated to the normal buffer's live bottom, so skip chunks that
-        // end on it. A chunk that *leaves* it must still record: quitting vim
-        // usually arrives together with the shell prompt, and skipping it
-        // would leave status detection reading stale rows until more output.
-        guard !isAlternateScreen else { return }
-
-        if isViewportAtBottom {
-            latestYBase = getTerminal().buffer.yDisp
-        }
-    }
-
-    /// Whether the viewport is following the live bottom rather than parked in
-    /// scrollback — the only moment `yDisp` is guaranteed to equal `yBase`.
-    ///
-    /// `scrollPosition` reports 1 once `yDisp` reaches the last scrollback row,
-    /// and `canScroll` is false when the whole buffer fits on screen, which
-    /// makes the viewport trivially "at the bottom".
-    private var isViewportAtBottom: Bool {
-        !canScroll || scrollPosition >= 1
     }
 
     /// Returns whether a status was applied.
