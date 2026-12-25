@@ -677,4 +677,26 @@ struct SwiftTermSeamTests {
             try await expectSent("\u{1b}[99;5u", by: view)
         }
     }
+
+    @Test("Switching tabs mid-composition drops the preedit")
+    func detachingDropsPreedit() async throws {
+        try await recording { view in
+            let window = NSWindow(contentRect: Self.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let container = NSView(frame: Self.frame)
+            window.contentView = container
+            container.addSubview(view)
+            feed(view, "\u{1b}[>1u")
+            view.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0),
+                               replacementRange: NSRange(location: NSNotFound, length: 0))
+            #expect(view.hasMarkedText())
+
+            view.removeFromSuperview()
+            container.addSubview(view)
+            #expect(!view.hasMarkedText())
+            view.keyDown(with: try controlC())
+            try await expectSent("\u{1b}[99;5u", by: view)
+        }
+    }
 }

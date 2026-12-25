@@ -31,15 +31,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
     private var pendingURL: URL?
     private var pendingCWD: String?
 
-    // SwiftTerm's NSTextInputClient implementation drops marked (preedit)
-    // text on the floor, so IME users only see the candidate window and
-    // have no inline view of the pinyin/romaji they're typing. We capture
-    // the marked string and render it in a small floating panel anchored
-    // at the caret.
-    private var markedString: String = ""
-    private var preeditPanel: NSPanel?
-    private var preeditLabel: NSTextField?
-
     // Observer for our window's occlusion state — see `viewDidMoveToWindow`.
     private var occlusionObserver: NSObjectProtocol?
 
@@ -573,7 +564,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         if let observer = occlusionObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        preeditPanel?.orderOut(nil)
     }
 
     /// SwiftTerm parses process output on its I/O thread and calls back there
@@ -781,61 +771,18 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         return true
     }
 
-    // MARK: - IME preedit (marked text)
-
-    override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        // Let SwiftTerm flip its kittyIsComposing flag so raw keys aren't
-        // forwarded to the shell mid-composition.
-        super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
-
-        let text: String
-        if let attr = string as? NSAttributedString {
-            text = attr.string
-        } else {
-            text = (string as? String) ?? ""
-        }
-        markedString = text
-        if text.isEmpty {
-            hidePreeditPanel()
-        } else {
-            showPreeditPanel(with: text)
-        }
-    }
-
-    override func unmarkText() {
-        super.unmarkText()
-        markedString = ""
-        hidePreeditPanel()
-    }
-
-    /// IMEs commit text via insertText: without always calling unmarkText
-    /// first, so we have to clear the preedit panel here too — otherwise the
-    /// last pinyin (e.g. "ce shi") stays on screen after "测试" is committed.
-    override func insertText(_ string: Any, replacementRange: NSRange) {
-        super.insertText(string, replacementRange: replacementRange)
-        if !markedString.isEmpty {
-            markedString = ""
-            hidePreeditPanel()
-        }
-    }
-
-    override func hasMarkedText() -> Bool {
-        return !markedString.isEmpty
-    }
-
-    override func markedRange() -> NSRange {
-        return markedString.isEmpty
-            ? NSRange(location: NSNotFound, length: 0)
-            : NSRange(location: 0, length: markedString.utf16.count)
-    }
-
+    /// Switching tabs mid-composition takes the view out of its window. Drop
+    /// the pinyin typed so far: SwiftTerm would keep it, and while anything is
+    /// composing it holds back every key.
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
-        if newWindow == nil {
-            markedString = ""
-            hidePreeditPanel()
+        if newWindow == nil, hasMarkedText() {
+            inputContext?.discardMarkedText()
+            unmarkText()
         }
     }
+
+    // MARK: - Repainting
 
     /// Repaint the whole view on the first display pass after any pause.
     ///
@@ -892,91 +839,6 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
             self.needsDisplay = true
         }
         needsDisplay = true
-    }
-
-    private func ensurePreeditPanel() -> (NSPanel, NSTextField) {
-        if let panel = preeditPanel, let label = preeditLabel {
-            return (panel, label)
-        }
-
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 80, height: 22),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        panel.hasShadow = false
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.level = .popUpMenu
-
-        // Mimic macOS Terminal: the preedit text renders inline at the caret
-        // with just an underline — no shadow or rounded corner. The container
-        // is filled with the terminal's background color (set in
-        // showPreeditPanel) so it covers the terminal's white block cursor
-        // sitting under the first character; otherwise that glyph would be
-        // white-on-white and invisible.
-        let container = NSView()
-        container.wantsLayer = true
-
-        let label = NSTextField(labelWithString: "")
-        label.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        label.backgroundColor = .clear
-        label.drawsBackground = false
-        label.isBezeled = false
-        label.isEditable = false
-        label.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            label.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            label.centerYAnchor.constraint(equalTo: container.centerYAnchor),
-        ])
-
-        panel.contentView = container
-        preeditPanel = panel
-        preeditLabel = label
-        return (panel, label)
-    }
-
-    private func showPreeditPanel(with text: String) {
-        let (panel, label) = ensurePreeditPanel()
-
-        // Match the terminal's foreground color so the preedit text stays
-        // legible against the (usually dark) terminal background, and fill the
-        // container with the terminal background so it masks the white block
-        // cursor underneath the first glyph.
-        let fg = nativeForegroundColor
-        label.superview?.layer?.backgroundColor = nativeBackgroundColor.cgColor
-        let attr = NSAttributedString(string: text, attributes: [
-            .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
-            .foregroundColor: fg,
-            .underlineColor: fg,
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
-        ])
-        label.attributedStringValue = attr
-        label.sizeToFit()
-        let labelSize = label.frame.size
-        panel.setContentSize(labelSize)
-
-        // firstRect returns the caret rect in screen coordinates. Render the
-        // text inline at the caret, like macOS Terminal: align the panel's
-        // bottom to the caret baseline so the preedit appears to sit on the
-        // current line. The system IME candidate window docks just below
-        // firstRect, so it stays clear of this inline text.
-        let caretRect = firstRect(forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
-        let origin = NSPoint(x: caretRect.origin.x, y: caretRect.origin.y)
-        panel.setFrameOrigin(origin)
-
-        if !panel.isVisible {
-            panel.orderFront(nil)
-        }
-    }
-
-    private func hidePreeditPanel() {
-        preeditPanel?.orderOut(nil)
     }
 }
 
