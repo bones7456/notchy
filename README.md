@@ -115,7 +115,7 @@ The tab context menu (right-click a tab) also gains **Create Checkpoint** — a 
 |----------|--------|
 | <kbd>Cmd</kbd>+<kbd>T</kbd> | New tab |
 | <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> | Shadow tab of the current tab (cd's into the same directory; Xcode/pinned tabs only) |
-| <kbd>Cmd</kbd>+<kbd>W</kbd> | Close the current tab |
+| <kbd>Cmd</kbd>+<kbd>W</kbd> | Close the current tab and everything running in it, background jobs included (unless started with `nohup`) |
 | <kbd>Cmd</kbd>+<kbd>1</kbd>…<kbd>9</kbd> | Jump to tab N |
 | <kbd>Ctrl</kbd>+<kbd>Tab</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Tab</kbd> | Cycle to the next / previous tab |
 | <kbd>Cmd</kbd>+<kbd>K</kbd> | Open the session quick switcher (fuzzy search, most-recently-used order) |

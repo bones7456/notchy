@@ -200,6 +200,21 @@ class ClickThroughTerminalView: LocalProcessTerminalView {
         showDefinition(for: NSAttributedString(string: info.word), at: info.anchor)
     }
 
+    /// Ends the tab's shell the way closing a terminal window does. The shell
+    /// passes the hangup on to its background jobs; just releasing the view
+    /// makes SwiftTerm kill the shell outright, which leaves those running.
+    func hangUp() {
+        // A restarted tab reuses the id at once. This view must not report its
+        // status, or its shell's exit, for the new one.
+        sessionId = nil
+        let pid = process.shellPid
+        guard pid > 0 else { return }
+        kill(pid, SIGHUP)
+        // Stay around to read what is still being written: a process can't
+        // finish exiting while its terminal holds unread output.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { withExtendedLifetime(self) {} }
+    }
+
     // MARK: - Image paste
 
     /// Check the live foreground job, since the user can start or quit Codex
@@ -1110,7 +1125,7 @@ class TerminalManager: NSObject, LocalProcessTerminalViewDelegate {
     }
 
     func destroyTerminal(for sessionId: UUID) {
-        terminals.removeValue(forKey: sessionId)
+        (terminals.removeValue(forKey: sessionId) as? ClickThroughTerminalView)?.hangUp()
     }
 
     /// Returns the current working directory of the shell for a session by reading

@@ -56,7 +56,7 @@ The SwiftUI `App` body intentionally exposes only an empty Settings scene. Runti
 
 `SessionStore.shared` is the source of truth for tabs, active session selection, pinned/collapsed state, dialog state, Xcode project detection state, checkpoint state, and terminal status. Prefer adding state there only when multiple views or controllers need it.
 
-Terminal views are cached in `TerminalManager.shared` by session UUID. `TerminalSession.generation` exists so a session can be restarted without changing its identity. If changing terminal lifecycle behavior, keep cache invalidation and SwiftUI attachment in sync.
+Terminal views are cached in `TerminalManager.shared` by session UUID. `TerminalSession.generation` exists so a session can be restarted without changing its identity. If changing terminal lifecycle behavior, keep cache invalidation and SwiftUI attachment in sync. End a tab's terminal through `ClickThroughTerminalView.hangUp()`; releasing the view alone leaves the shell's background jobs running.
 
 `ClickThroughTerminalView.paste(_:)` forwards a clipboard holding an image and no text as Ctrl+V (a file URL alongside must point to an image file) when Codex CLI is in the terminal's foreground process group. All other pastes go through SwiftTerm.
 

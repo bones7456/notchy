@@ -386,7 +386,6 @@ struct SwiftTermSeamTests {
         try await waitUntil("echoed line") { screenContains(view, "GOT:hello") }
     }
 
-    /// Closing a tab only drops its view (`TerminalManager.destroyTerminal`).
     @Test("Releasing the view ends its shell")
     func releasingViewEndsShell() async throws {
         var view: ClickThroughTerminalView? = makeView()
@@ -396,6 +395,49 @@ struct SwiftTermSeamTests {
         #expect(pid > 0 && kill(pid, 0) == 0)
         view = nil
         try await waitUntil("shell exit") { kill(pid, 0) != 0 }
+    }
+
+    /// Closing a tab hangs up and drops the view (`TerminalManager.destroyTerminal`).
+    @Test("Hanging up ends a shell that exits slowly, and its background jobs")
+    func hangUpEndsJobs() async throws {
+        let jobFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("notchy-job-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: jobFile) }
+        var view: ClickThroughTerminalView? = makeView()
+        view!.sessionId = UUID()
+        // Only an interactive shell has jobs to pass a hangup on to. This one
+        // still writes, after a delay, more than a terminal holds unread.
+        view!.startProcess(
+            executable: "/bin/zsh", args: ["-f", "-i"],
+            environment: ["TERM=xterm-256color", "PATH=/usr/bin:/bin"])
+        view!.send(txt: "zshexit() { sleep 0.3; yes | head -c 100000 }; sleep 60 & echo $! > '\(jobFile)'\r")
+        var job: pid_t = 0
+        try await waitUntil("background job") {
+            job = (try? String(contentsOfFile: jobFile, encoding: .utf8))
+                .flatMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+            return job > 0
+        }
+        try #require(job > 0)
+        defer { kill(job, SIGKILL) }
+        let shell = view!.process.shellPid
+
+        // Without the pool, a leftover reference can keep the view reading
+        // longer than closing a tab does.
+        autoreleasepool {
+            view!.hangUp()
+            #expect(view!.sessionId == nil)
+            view = nil
+        }
+        try await waitUntil("job exit") { !processExists(job) }
+        try await waitUntil("shell exit") { !processExists(shell) }
+    }
+
+    /// Unlike `kill(pid, 0)`, also true for a process stuck while exiting.
+    private func processExists(_ pid: pid_t) -> Bool {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var name = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        return sysctl(&name, 4, &info, &size, nil, 0) == 0 && size > 0
     }
 
     @Test("Status reads the live bottom while the user browses scrollback")
@@ -518,6 +560,47 @@ struct SwiftTermSeamTests {
         view.process.send(data: [0x04]) // EOF
         try await waitUntil("cat exit") { screenContains(view, "EXITED") }
         #expect(!view.foregroundProcessNames.contains("cat"))
+    }
+
+    /// A shell ends with its tab, or with Notchy, only because the kernel hangs
+    /// up when the last copy of the terminal's master side closes. Any process
+    /// started later that inherited a copy keeps the shell, and the agent in
+    /// it, running unseen.
+    @Test("A tab's processes don't hold an earlier tab's terminal open")
+    func laterTabsDontInheritTerminals() async throws {
+        let first = makeView()
+        let second = makeView()
+        defer {
+            first.terminate()
+            second.terminate()
+        }
+        run("sleep 30", in: first)
+        var master = stat()
+        try #require(fstat(first.process.childfd, &master) == 0)
+        // Until its output shows, the child may not have exec'ed yet and still
+        // has everything the test host has open.
+        run("echo READY; sleep 30", in: second)
+        try await waitUntil("second child") { screenContains(second, "READY") }
+
+        let devices = openDevices(of: second.process.shellPid)
+        #expect(!devices.isEmpty) // its own terminal, so the lookup works
+        #expect(!devices.contains(master.st_rdev))
+    }
+
+    /// Device numbers of the files a process has open.
+    private func openDevices(of pid: pid_t) -> [dev_t] {
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: 1024)
+        let bytes = descriptors.withUnsafeMutableBytes {
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+        }
+        return descriptors.prefix(max(0, Int(bytes)) / MemoryLayout<proc_fdinfo>.stride).compactMap {
+            var info = vnode_fdinfo()
+            let size = Int32(MemoryLayout<vnode_fdinfo>.size)
+            guard $0.proc_fdtype == PROX_FDTYPE_VNODE,
+                  proc_pidfdinfo(pid, $0.proc_fd, PROC_PIDFDVNODEINFO, &info, size) == size
+            else { return nil }
+            return dev_t(bitPattern: info.pvi.vi_stat.vst_rdev)
+        }
     }
 
     // MARK: - Keyboard input
