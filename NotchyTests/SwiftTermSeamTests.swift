@@ -240,10 +240,22 @@ struct SwiftTermSeamTests {
         #expect(view.expandToken(row: 0, col: 2, allowed: ClickThroughTerminalView.wordCharacters) == nil)
     }
 
+    private final class ScaledWindow: NSWindow {
+        var scale: CGFloat = 2
+        override var backingScaleFactor: CGFloat { scale }
+    }
+
     /// Half a point per column adds up to several columns at the right edge.
-    @Test("Cell size matches SwiftTerm's grid", arguments: [10, 11, 12, 13, 14, 15, 16, 17, 18])
-    func cellSizeMatchesGrid(fontSize: Int) {
+    /// The window supplies the pixel density cells are rounded to; without one,
+    /// SwiftTerm uses the main screen's, which differs between machines.
+    @Test("Cell size matches SwiftTerm's grid", arguments: 10...18, [1, 2] as [CGFloat])
+    func cellSizeMatchesGrid(fontSize: Int, scale: CGFloat) {
         let view = makeView()
+        let window = ScaledWindow(contentRect: Self.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.scale = scale
+        window.contentView = view
         view.scrollerStyle = .overlay // a legacy scroller adds to the grid's width
         view.font = .monospacedSystemFont(ofSize: CGFloat(fontSize), weight: .regular)
         let grid = view.getOptimalFrameSize(), cell = view.cellDimensions()
